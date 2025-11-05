@@ -32,7 +32,7 @@ git config --global http.emptyAuth true
 unset SSH_ASKPASS
 ```
 
-## Pull the CalVision Crystal DAQ testing framework to your local device (MacOS)
+## Pull the CalVision Crystal DAQ testing framework to your local device
 
 ```
 mkdir CalVision; cd Calvision
