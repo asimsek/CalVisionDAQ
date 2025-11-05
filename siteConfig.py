@@ -38,7 +38,7 @@ ACQUISITION = {
     "encoding": "ASCII",
     "data_start": 1,
     "data_stop": 20000,        # how many points per CURVe?
-    "sleep": 0.05,             # pause between chunks
+    "sleep": 0.0,              # pause between chunks
     "horizontal_scale": 40e-9, # 1e-3 = 1.0 ms/div
     "horizontal_mode": "AUTO",
 }
