@@ -159,13 +159,11 @@ class ScopeAcquisition:
             except Exception:
                 pass
 
-            # clear only once
-            if not self._cleared_once:
-                try:
-                    scope.write("*CLS")
-                except Exception:
-                    pass
-                self._cleared_once = True
+            try:
+                scope.write("*CLS")
+                scope.write("CLEAR")
+            except Exception:
+                pass
 
             # --- NEW: conditionally read back ---
             do_readback = getattr(siteConfig, "READBACK", {}).get("enable", True)
