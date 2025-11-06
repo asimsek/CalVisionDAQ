@@ -8,6 +8,10 @@ OSC = {
     "TIMEOUT_MS": 10000,
 }
 
+READBACK = {
+    "enable": False,   # set to False to skip all SCPI readback/printing
+}
+
 
 # ---------------------------------------------------------------------
 # CHANNEL SETTINGS
@@ -22,7 +26,7 @@ CHANNELS = {
         "coupling": "DC",
     },
     "CH2": {
-        "enable": False,
+        "enable": True,
         "scale": 0.1,         # V/div
         "position": 3,        # move N div up/down
         "bandwidth": "250e6", # "FULL" or "250e6" = "250MHz"
@@ -53,19 +57,22 @@ TRIGGER = {
     "source": "CH1",
     "level_mv": -50,   # mV - osilloscope may slightly adjust this according to the div settings (eg. 50 -> 48)
     "coupling": "DC",
-    "slope": "FALL",
-    "holdoff_us": 1,   # microseconds
+    "slope": "FALL",   # FALL / RISE
+    "holdoff_us": 0,   # microseconds
 }
 
 # ---------------------------------------------------------------------
 # COINCIDENCE / LOGIC TRIGGER
 # ---------------------------------------------------------------------
 COINCIDENCE = {
-    "enable": False,
+    "enable": True,
+    "mode": "NORMal",
     "function": "AND",
     "sources": ["CH1", "CH2"],
-    "level_volts": -0.1,
-    "mode": "NORMal",
+    "clock_source": "CH1",
+    "clock_threshold": -50,
+    "holdoff_us": 0,
+    "slope": "FALL",
 }
 
 

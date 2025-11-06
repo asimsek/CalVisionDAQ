@@ -47,7 +47,7 @@ def main():
             from utils.file_io import save_measurements_csv
             out_csv = outdir / f"measurements_{ts}.csv"
             save_measurements_csv(str(out_csv), rows)
-            print(f"Run finished. Total triggers: {len(rows)}")
+            print(f"Run finished. Total triggered events: {len(rows)}")
         else:
             chunks = acq.acquire_for(duration_s=args.duration, channel=args.channel)
             session_dir = outdir / f"session_{ts}"

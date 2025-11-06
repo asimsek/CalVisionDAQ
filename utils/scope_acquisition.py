@@ -15,17 +15,30 @@ class ScopeAcquisition:
         self.scale_cache: Dict[str, Dict[str, float]] = {}
         self.chunk_points = siteConfig.ACQUISITION["data_stop"]
         self.acq_counter_base = 0
+        self.total_acq_since_init = 0
+        self._cleared_once = False
 
     # ------------------------------------------------------
     # setup
     # ------------------------------------------------------
     def _apply_channel_settings(self, scope):
+        co = getattr(siteConfig, "COINCIDENCE", {})
+        do_align = co.get("enable", False) and co.get("clock_source", None) is not None
+        ref_ch = co.get("clock_source", "CH1")
+        ref_pos = None
+
+        if do_align:
+            ref_conf = siteConfig.CHANNELS.get(ref_ch, {})
+            ref_pos = ref_conf.get("position", None)
+
         for ch_name, ch_conf in siteConfig.CHANNELS.items():
             if not ch_conf.get("enable", False):
                 continue
             if "scale" in ch_conf:
                 scope.write(f"{ch_name}:SCALE {ch_conf['scale']}")
-            if "position" in ch_conf:
+            if do_align and ref_pos is not None:
+                scope.write(f"{ch_name}:POSITION {ref_pos}")
+            elif "position" in ch_conf:
                 scope.write(f"{ch_name}:POSITION {ch_conf['position']}")
             if "bandwidth" in ch_conf:
                 scope.write(f"{ch_name}:BANDWIDTH {ch_conf['bandwidth']}")
@@ -33,6 +46,7 @@ class ScopeAcquisition:
                 scope.write(f"{ch_name}:TERMINATION {ch_conf['termination']}")
             if "coupling" in ch_conf:
                 scope.write(f"{ch_name}:COUPLING {ch_conf['coupling']}")
+
 
     def _apply_horizontal_settings(self, scope):
         horiz = siteConfig.ACQUISITION
@@ -72,14 +86,53 @@ class ScopeAcquisition:
         scope.write("TRIGger:A:TYPE LOGIc")
         scope.write(f"TRIGger:A:MODE {co.get('mode', 'NORMal')}")
         scope.write(f"TRIGger:A:LOGIc:FUNC {co.get('function', 'AND')}")
-        for i, src in enumerate(co.get("sources", []), start=1):
-            scope.write(f"TRIGger:A:LOGIc:INPut{i}:SOURCE {src}")
-            lvl_v = co.get("level_volts", None)
-            lvl_mv = co.get("level_mv", None)
-            if lvl_mv is not None:
-                lvl_v = float(lvl_mv) / 1000.0
-            if lvl_v is not None:
-                scope.write(f"TRIGger:A:LOGIc:INPut{i}:LEVEL {lvl_v}")
+
+        # map sources, no per-channel levels
+        for src in co.get("sources", []):
+            try:
+                scope.write(f"TRIGger:A:LOGIc:INPut:{src} X")
+            except Exception:
+                pass
+
+        clk = co.get("clock_source", None)
+        if clk:
+            # this is the one we saw working on your scope
+            scope.write(f"TRIGger:A:LOGIc:INPut:CLOCk:SOURce {clk}")
+
+            # clock edge / polarity
+            slope = str(co.get("slope", "FALL")).upper()
+            pol = "NEGative" if slope == "FALL" else "POSitive"
+            for cmd in (
+                f"TRIGger:A:LOGIc:INPut:CLOCk:EDGE {slope}",
+                f"TRIGger:A:LOGIc:INPut:CLOCk:POLarity {pol}",
+                f"TRIGger:A:LOGIc:POLarity {pol}",
+            ):
+                try:
+                    scope.write(cmd)
+                except Exception:
+                    pass
+
+            # clock threshold
+            clk_mv = co.get("clock_threshold", None)
+            if clk_mv is not None:
+                clk_v = float(clk_mv) / 1000.0
+                # fire all plausible Tek spellings
+                for cmd in (
+                    f"TRIGger:A:LEVel:{clk} {clk_v}",
+                ):
+                    try:
+                        scope.write(cmd)
+                    except Exception:
+                        pass
+
+        # holdoff
+        holdoff_s = co.get("holdoff", None)
+        holdoff_us = co.get("holdoff_us", None)
+        if holdoff_us is not None:
+            holdoff_s = float(holdoff_us) * 1e-6
+        if holdoff_s is None:
+            holdoff_s = 0.0
+        scope.write(f"TRIGger:A:HOLDoff:TIME {holdoff_s}")
 
     def _apply_trigger_settings(self, scope):
         if siteConfig.COINCIDENCE.get("enable", False):
@@ -91,23 +144,40 @@ class ScopeAcquisition:
 
     def apply_all_settings(self):
         with self.session.session() as scope:
+            try:
+                scope.write("ACQuire:STATE STOP")
+            except Exception:
+                pass
+
             self._apply_channel_settings(scope)
             self._apply_horizontal_settings(scope)
             self._apply_trigger_settings(scope)
 
-            # Clear acquisition stats on the scope
+            # turn off search tab if it pops up
             try:
-                scope.write("CLEAR")
+                scope.write("SEARCH:STATE OFF")
             except Exception:
+                pass
+
+            # clear only once
+            if not self._cleared_once:
                 try:
                     scope.write("*CLS")
                 except Exception:
                     pass
+                self._cleared_once = True
 
-            self.acq_counter_base = self._read_acq_count(scope)
-            current = self._read_back_settings(scope)
-            self._pretty_print_settings(current)
-            #print(f"(scope acq count baseline = {self.acq_counter_base})")
+            # --- NEW: conditionally read back ---
+            do_readback = getattr(siteConfig, "READBACK", {}).get("enable", True)
+            if do_readback:
+                self.acq_counter_base = self._read_acq_count(scope)
+                current = self._read_back_settings(scope)
+                self._pretty_print_settings(current)
+
+            try:
+                scope.write("ACQuire:STATE RUN")
+            except Exception:
+                pass
 
     def _read_acq_count(self, scope) -> int:
         try:
@@ -118,15 +188,12 @@ class ScopeAcquisition:
 
 
     def _read_back_settings(self, scope):
-        out = {
-            "channels": {},
-            "horizontal": {},
-            "trigger": {},
-        }
-
-        # channels we have in config
-        for ch_name in siteConfig.CHANNELS.keys():
+        out = {"channels": {}, "horizontal": {}, "trigger": {}}
+        for ch_name, ch_conf in siteConfig.CHANNELS.items():
             ch = {}
+            if not ch_conf.get("enable", False):
+                out["channels"][ch_name] = ch
+                continue
             try:
                 ch["scale"] = scope.query(f"{ch_name}:SCALE?").strip()
             except Exception:
@@ -147,10 +214,7 @@ class ScopeAcquisition:
                 ch["coupling"] = scope.query(f"{ch_name}:COUPLING?").strip()
             except Exception:
                 pass
-
             out["channels"][ch_name] = ch
-
-        # horizontal
         try:
             out["horizontal"]["mode"] = scope.query("HORizontal:MODE?").strip()
         except Exception:
@@ -159,8 +223,6 @@ class ScopeAcquisition:
             out["horizontal"]["scale"] = scope.query("HORizontal:MAIN:SCALE?").strip()
         except Exception:
             pass
-
-        # trigger (A)
         trig = {}
         try:
             trig["type"] = scope.query("TRIGger:A:TYPE?").strip()
@@ -170,31 +232,84 @@ class ScopeAcquisition:
             trig["mode"] = scope.query("TRIGger:A:MODE?").strip()
         except Exception:
             pass
-        try:
-            trig["source"] = scope.query("TRIGger:A:EDGE:SOURCE?").strip()
-        except Exception:
-            pass
-        try:
-            trig["slope"] = scope.query("TRIGger:A:EDGE:SLOPE?").strip()
-        except Exception:
-            pass
-        try:
-            trig["coupling"] = scope.query("TRIGger:A:EDGE:COUPLING?").strip()
-        except Exception:
-            pass
-        try:
-            src = siteConfig.TRIGGER.get("source", "CH1")
-            trig["level_v"] = scope.query(f"TRIGger:A:LEVel:{src}?").strip()
-        except Exception:
-            pass
+        if siteConfig.COINCIDENCE.get("enable", False):
+            trig["logic_func"] = siteConfig.COINCIDENCE.get("function", "AND")
+
+            # source
+            clk_src = ""
+            for q in (
+                "TRIGger:A:LOGIc:INPut:CLOCk:SOURce?",
+                "TRIGger:A:LOGIc:CLOCk:SOURce?",
+            ):
+                try:
+                    clk_src = scope.query(q).strip()
+                    if clk_src:
+                        break
+                except Exception:
+                    continue
+            if clk_src:
+                trig["clock_source"] = clk_src
+
+            for q in (
+                "TRIGger:A:LOGIc:INPut:CLOCk:EDGE?",
+                "TRIGger:A:LOGIc:INPut:CLOCk:POLarity?",
+                "TRIGger:A:LOGIc:POLarity?",
+            ):
+                try:
+                    val = scope.query(q).strip()
+                    if val:
+                        trig["clock_edge"] = val
+                        break
+                except Exception:
+                    continue
+
+            thr_val = ""
+            for q in (
+                # try level first
+                "TRIGger:A:LOGIc:INPut:CLOCk:LEVel?",
+                "TRIGger:A:LOGIc:CLOCk:LEVel?",
+                # then the older threshold-style forms
+                "TRIGger:A:LOGIc:INPut:CLOCk:THReshold?",
+                "TRIGger:A:LOGIc:THReshold?",
+                f"TRIGger:A:LOGIc:THReshold:{clk_src}?" if clk_src else "",
+                f"TRIGger:A:LOGIc:INPut:{clk_src}:THReshold?" if clk_src else "",
+            ):
+                if not q:
+                    continue
+                try:
+                    v = scope.query(q).strip()
+                    if v:
+                        thr_val = v
+                        break
+                except Exception:
+                    continue
+            if thr_val:
+                trig["clock_level_v"] = thr_val
+        else:
+            try:
+                trig["source"] = scope.query("TRIGger:A:EDGE:SOURCE?").strip()
+            except Exception:
+                pass
+            try:
+                trig["slope"] = scope.query("TRIGger:A:EDGE:SLOPE?").strip()
+            except Exception:
+                pass
+            try:
+                trig["coupling"] = scope.query("TRIGger:A:EDGE:COUPLING?").strip()
+            except Exception:
+                pass
+            try:
+                src = siteConfig.TRIGGER.get("source", "CH1")
+                trig["level_v"] = scope.query(f"TRIGger:A:LEVel:{src}?").strip()
+            except Exception:
+                pass
         try:
             trig["holdoff_s"] = scope.query("TRIGger:A:HOLDoff:TIME?").strip()
         except Exception:
             pass
-
         out["trigger"] = trig
-
         return out
+
 
     def _pretty_print_settings(self, settings: dict):
         def fmt_vdiv(vstr: str) -> str:
@@ -289,9 +404,15 @@ class ScopeAcquisition:
             if k == "level_v":
                 v = fmt_trigger_level(v)
             elif k == "holdoff_s":
-                # holdoff is in seconds, make it nicer too
                 v = fmt_sdiv(v)
+            elif k == "clock_level_v":
+                try:
+                    f = float(v)
+                    v = f"{f*1000:.1f} mV"
+                except Exception:
+                    pass
             print(f"  {k:12s}: {v}")
+
         print("=== end ===")
 
 
@@ -404,35 +525,49 @@ class ScopeAcquisition:
                 last_state = trig_state
                 time.sleep(sleep_s)
 
-        with self.session.session() as scope:
-            cur = self._read_acq_count(scope)
-            rel = cur - self.acq_counter_base
-            #print(f"Oscilloscope nAcquisition: {rel}")
+        self.total_acq_since_init += len(chunks)
+        print(f"Oscilloscope nAcquisition (since init): {self.total_acq_since_init}")
 
         return chunks
 
     def acquire_measurements_for(self, duration_s: float):
         sleep_s = siteConfig.ACQUISITION["sleep"]
         rows = []
-        start = time.time()
+        start_wall = time.time()
+
         with self.session.session() as scope:
-            last_state = ""
-            while (time.time() - start) < duration_s:
-                trig_state = scope.query("TRIGger:STATE?").strip().upper()
-                if trig_state == "TRIGGER" and last_state != "TRIGGER":
-                    meas_vals = self._read_measurements(scope)
-                    meas_vals["ts"] = time.time()
-                    rows.append(meas_vals)
-                last_state = trig_state
+            start_acq = self._read_acq_count(scope)
+            last_acq = start_acq
+
+            while (time.time() - start_wall) < duration_s:
+                cur_acq = self._read_acq_count(scope)
+                if cur_acq < last_acq:
+                    start_acq = cur_acq
+                    last_acq = cur_acq
+                    time.sleep(sleep_s)
+                    continue
+
+                if cur_acq > last_acq:
+                    missed = cur_acq - last_acq
+                    for i in range(missed):
+                        meas_vals = self._read_measurements(scope)
+                        meas_vals["ts"] = time.time()
+                        meas_vals["acq_idx"] = last_acq + 1 + i
+                        rows.append(meas_vals)
+                    last_acq = cur_acq
                 time.sleep(sleep_s)
 
-        # show how many acquisitions the scope thinks happened
-        with self.session.session() as scope:
-            cur = self._read_acq_count(scope)
-            rel = cur - self.acq_counter_base
-            #print(f"Oscilloscope nAcquisition: {rel}")
+            end_acq = self._read_acq_count(scope)
+            run_triggers = max(0, end_acq - start_acq)
+            if run_triggers != len(rows):
+                print(f"[warn] scope recorded {run_triggers} acquisitions, collected {len(rows)} rows")
+
+        # the scope's current value
+        self.total_acq_since_init += run_triggers
+        print(f"Oscilloscope nAcquisition (since init): {self.total_acq_since_init}")
 
         return rows
+
 
     def acquire_until_stop(self,
                            channel: str = None,
